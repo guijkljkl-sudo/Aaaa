@@ -1,0 +1,151 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    # Requer uma máquina self-hosted registrada no repositório com essas labels
+    runs-on: [self-hosted, windows, x64, 9950x3d, rtx-5090, nvme-1tb]
+    # Limite válido apenas em self-hosted runners (runners hospedados pelo GitHub têm teto de 360 min)
+    timeout-minutes: 4600
+
+    steps:
+      - name: Check Runner Hardware
+        run: |
+          Write-Host "=== HARDWARE CHECK ==="
+          $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+          $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+          Write-Host "CPU: $cpu"
+          Write-Host "RAM Total: ${ramGB} GB"
+
+          Write-Host "`n--- Discos / SSDs ---"
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -ne $null } |
+            Select-Object Name,
+              @{Name="Free(GB)";Expression={[math]::Round($_.Free/1GB,1)}},
+              @{Name="Total(GB)";Expression={[math]::Round(($_.Used+$_.Free)/1GB,1)}} |
+            Format-Table -AutoSize
+
+          Write-Host "--- GPU ---"
+          if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+              nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+          } else {
+              Write-Warning "nvidia-smi não encontrado; verifique os drivers da GPU."
+          }
+
+          Write-Host "`n--- Placa-mae / BIOS ---"
+          Get-CimInstance Win32_BaseBoard | Select-Object Manufacturer, Product | Format-Table -AutoSize
+
+      - name: Configure Core RDP Settings
+        run: |
+          # Habilita o Área de Trabalho Remota (RDP)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+
+          # Mantém a Autenticação no Nível de Rede (NLA) ativada para maior segurança
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 1 -Force
+
+          # Remove regra anterior caso exista, sem gerar erro na primeira execução
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+
+          # Libera a porta 3389
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          # Garante que o serviço de Área de Trabalho Remota esteja em execução
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Secure Password
+        run: |
+          $charSet = @{
+              Upper   = [char[]](65..90)      # A-Z
+              Lower   = [char[]](97..122)     # a-z
+              Number  = [char[]](48..57)      # 0-9
+              Special = ([char[]](33..47) + [char[]](58..64) +
+                         [char[]](91..96) + [char[]](123..126))
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
+              Set-LocalUser -Name "RDP" -Password $securePass
+          } else {
+              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+              Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+              Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          }
+
+          "RDP_PASSWORD=$password" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install Tailscale
+        run: |
+          if (-not (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe")) {
+              $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.104.7-amd64.msi"
+              $installerPath = "$env:TEMP\tailscale.msi"
+
+              Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+              Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+              Remove-Item $installerPath -Force
+          }
+
+      - name: Establish Tailscale Connection
+        run: |
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
+
+          & $tsExe up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="gh-runner-$env:GITHUB_RUN_ID" --unattended
+
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 12) {
+              $ipOutput = & $tsExe ip -4 2>$null | Select-Object -First 1
+              if ($ipOutput) {
+                  $tsIP = $ipOutput.Trim()
+              } else {
+                  Start-Sleep -Seconds 5
+                  $retries++
+              }
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Maintain Connection
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address:  $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: $env:RDP_PASSWORD"
+          Write-Host "==================`n"
+
+          while ($true) {
+              Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] RDP Active - Cancele o workflow manualmente para encerrar"
+              Start-Sleep -Seconds 300
+          }
